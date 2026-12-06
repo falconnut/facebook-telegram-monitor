@@ -6,12 +6,26 @@ import { allPostIds, mergePosts, postWasSeen } from "./post-identity.mjs";
 
 const PAGE_URL = process.env.FB_PAGE_URL
   || "https://www.facebook.com/people/Golfclub-by-benz/100083124501694/";
-const PAGE_URLS = [
-  PAGE_URL,
-  "https://www.facebook.com/profile.php?id=100083124501694&sk=posts",
-  `${PAGE_URL.replace(/\/$/, "")}/posts/`,
-];
-const STATE_PATH = process.env.STATE_PATH || "data/state.json";
+const targets = [{
+  name: "Golfclub by benz",
+  urls: [
+    PAGE_URL,
+    "https://www.facebook.com/profile.php?id=100083124501694&sk=posts",
+    `${PAGE_URL.replace(/\/$/, "")}/posts/`,
+  ],
+  statePath: process.env.STATE_PATH || "data/state.json",
+  debugPrefix: "debug-facebook-source",
+}];
+
+const profileUrl = process.env.FB_TONG_PROFILE_URL?.replace(/\/$/, "");
+if (profileUrl) {
+  targets.push({
+    name: "Tong KatatichodGolf",
+    urls: [profileUrl, `${profileUrl}/posts/`],
+    statePath: "data/state-tong.json",
+    debugPrefix: "debug-facebook-tong-source",
+  });
+}
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN;
 const TELEGRAM_CHAT_ID = process.env.TELEGRAM_CHAT_ID;
 const BROWSER_CHANNEL = process.env.BROWSER_CHANNEL;
@@ -54,9 +68,9 @@ function postIdFromUrl(url) {
     || url;
 }
 
-async function loadState() {
+async function loadState(statePath) {
   try {
-    const parsed = JSON.parse(await readFile(STATE_PATH, "utf8"));
+    const parsed = JSON.parse(await readFile(statePath, "utf8"));
     return {
       seen: Array.isArray(parsed.seen) ? parsed.seen : [],
       updatedAt: parsed.updatedAt || null,
@@ -67,12 +81,12 @@ async function loadState() {
   }
 }
 
-async function saveState(state) {
+async function saveState(statePath, state) {
   const output = {
     seen: [...new Set(state.seen)].slice(0, MAX_SEEN),
     updatedAt: new Date().toISOString(),
   };
-  await writeFile(STATE_PATH, `${JSON.stringify(output, null, 2)}\n`, "utf8");
+  await writeFile(statePath, `${JSON.stringify(output, null, 2)}\n`, "utf8");
 }
 
 async function collectPosts(pageUrl, debugPath, onPosts) {
@@ -184,10 +198,10 @@ async function readVisiblePosts(page) {
     return [...unique.values()];
 }
 
-async function collectPostsWithRetry(onPosts, maxAttemptsPerUrl = 2) {
+async function collectPostsWithRetry({ name, urls, debugPrefix }, onPosts, maxAttemptsPerUrl = 2) {
   let lastError = new Error("No Facebook posts with permanent links were found");
   const collected = [];
-  let pending = PAGE_URLS.map((pageUrl, index) => ({ pageUrl, index }));
+  let pending = urls.map((pageUrl, index) => ({ pageUrl, index }));
 
   for (let attempt = 1; attempt <= maxAttemptsPerUrl && pending.length > 0; attempt += 1) {
     const retry = [];
@@ -195,13 +209,13 @@ async function collectPostsWithRetry(onPosts, maxAttemptsPerUrl = 2) {
       try {
         const posts = await collectPosts(
           source.pageUrl,
-          `debug-facebook-source-${source.index + 1}-attempt-${attempt}.png`,
+          `${debugPrefix}-${source.index + 1}-attempt-${attempt}.png`,
           onPosts,
         );
         if (posts.length > 0) {
           collected.push(...posts);
           console.log(
-            `Facebook source ${source.index + 1}/${PAGE_URLS.length} returned ${posts.length} posts${attempt > 1 ? ` on attempt ${attempt}` : ""}.`,
+            `${name}: Facebook source ${source.index + 1}/${urls.length} returned ${posts.length} posts${attempt > 1 ? ` on attempt ${attempt}` : ""}.`,
           );
           continue;
         }
@@ -212,7 +226,7 @@ async function collectPostsWithRetry(onPosts, maxAttemptsPerUrl = 2) {
 
       retry.push(source);
       console.warn(
-        `Facebook source ${source.index + 1}/${PAGE_URLS.length} attempt ${attempt}/${maxAttemptsPerUrl} failed (${source.pageUrl}): ${lastError.message}`,
+        `${name}: Facebook source ${source.index + 1}/${urls.length} attempt ${attempt}/${maxAttemptsPerUrl} failed (${source.pageUrl}): ${lastError.message}`,
       );
     }
 
@@ -226,7 +240,7 @@ async function collectPostsWithRetry(onPosts, maxAttemptsPerUrl = 2) {
 
   const posts = mergePosts(collected);
   console.log(
-    `Collected ${posts.length} unique posts from ${PAGE_URLS.length - pending.length}/${PAGE_URLS.length} Facebook sources.`,
+    `${name}: Collected ${posts.length} unique posts from ${urls.length - pending.length}/${urls.length} Facebook sources.`,
   );
   return posts;
 }
@@ -261,18 +275,19 @@ async function sendTelegramMessage(message) {
   }
 }
 
-async function sendTelegram(post) {
+async function sendTelegram(post, name) {
   const prefix = post.timeText ? `โพสต์ใหม่ (${post.timeText})` : "โพสต์ใหม่";
-  await sendTelegramMessage(`${prefix}\n\n${post.text}\n\n${post.url}`);
+  await sendTelegramMessage(`${prefix} จาก ${name}\n\n${post.text}\n\n${post.url}`);
 }
 
-async function main() {
-  const state = await loadState();
+async function monitorTarget(target) {
+  const { name, statePath } = target;
+  const state = await loadState(statePath);
   const seen = new Set(state.seen);
   const added = new Set();
   const attempted = new Set();
   let deliveryError;
-  const posts = await collectPostsWithRetry(async (batch) => {
+  const posts = await collectPostsWithRetry(target, async (batch) => {
     if (TEST_NOTIFICATION || state.seen.length === 0) return;
     for (const post of mergePosts(batch).reverse()) {
       if (!postWasSeen(post, seen)) {
@@ -282,7 +297,7 @@ async function main() {
           if (postWasSeen(post, attempted)) continue;
           for (const id of post.ids) attempted.add(id);
           try {
-            await sendTelegram(post);
+            await sendTelegram(post, name);
             console.log(`Sent post ${post.id}`);
           } catch (error) {
             deliveryError ??= error;
@@ -301,19 +316,19 @@ async function main() {
 
   if (TEST_NOTIFICATION) {
     await sendTelegramMessage(
-      `✅ ทดสอบระบบสำเร็จ\n\nตรวจสอบเพจ Golfclub by benz ได้ตามปกติ\nพบโพสต์ล่าสุด ${posts.length} โพสต์\n\n${posts[0].url}`,
+      `✅ ทดสอบระบบสำเร็จ\n\nตรวจสอบ ${name} ได้ตามปกติ\nพบโพสต์ล่าสุด ${posts.length} โพสต์\n\n${posts[0].url}`,
     );
     console.log("Test notification sent to Telegram.");
     return;
   }
 
   if (state.seen.length === 0) {
-    await saveState({ seen: allPostIds(posts) });
-    console.log(`Baseline created with ${posts.length} posts; no alerts sent.`);
+    await saveState(statePath, { seen: allPostIds(posts) });
+    console.log(`${name}: Baseline created with ${posts.length} posts; no alerts sent.`);
     return;
   }
 
-  if (added.size > 0) await saveState({ seen: [...added, ...state.seen] });
+  if (added.size > 0) await saveState(statePath, { seen: [...added, ...state.seen] });
   for (const post of posts) {
     if (!postWasSeen(post, seen) && postAgeHours(post) === null) {
       console.log(`Will retry post with unknown time: ${post.id}`);
@@ -322,7 +337,11 @@ async function main() {
   if (deliveryError) throw deliveryError;
 }
 
-main().catch((error) => {
-  console.error(error instanceof Error ? error.message : String(error));
-  process.exitCode = 1;
-});
+const results = await Promise.allSettled(targets.map(monitorTarget));
+for (const [index, result] of results.entries()) {
+  if (result.status === "rejected") {
+    const error = result.reason;
+    console.error(`${targets[index].name}: ${error instanceof Error ? error.message : String(error)}`);
+    process.exitCode = 1;
+  }
+}
